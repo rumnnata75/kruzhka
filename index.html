@@ -631,6 +631,13 @@
         <span>Прозрачный фон для PNG</span>
         <input type="checkbox" id="transparentPng">
       </label>
+      <div class="control">
+        <div class="control-row">
+          <span>ImgBB API-ключ (для коротких ссылок)</span>
+          <a href="https://api.imgbb.com/" target="_blank" rel="noopener" style="font-size:11px;color:var(--accent);text-decoration:none;font-weight:600;">Получить</a>
+        </div>
+        <input type="text" id="imgbbKey" placeholder="Вставь ключ один раз — сохранится сам" autocomplete="off">
+      </div>
       <button class="btn btn-primary" id="createLinkBtn">Создать ссылку для просмотра</button>
       <div class="link-box" id="linkBox">
         <div class="link-row">
@@ -1760,9 +1767,56 @@
     }, 'image/png');
   });
 
-  // ===== Create Shareable Link for Viewing =====
+  // ===== Create Shareable Link for Viewing (short ?img= via ImgBB API, or fallback #m=) =====
+  const IMGBB_KEY_STORAGE = 'mug3d_imgbb_key';
+  const imgbbKeyInput = document.getElementById('imgbbKey');
+  try {
+    const savedKey = localStorage.getItem(IMGBB_KEY_STORAGE);
+    if (savedKey) imgbbKeyInput.value = savedKey;
+  } catch (_) {}
+  imgbbKeyInput.addEventListener('input', () => {
+    try { localStorage.setItem(IMGBB_KEY_STORAGE, imgbbKeyInput.value.trim()); } catch (_) {}
+  });
+
+  function buildShortUrlFromImage(imageUrl) {
+    const base = window.location.href.split('#')[0].split('?')[0];
+    const params = new URLSearchParams();
+    params.set('img', imageUrl);
+    if (renderer.bodyColor && renderer.bodyColor.toLowerCase() !== '#ffffff') params.set('b', renderer.bodyColor.replace('#', ''));
+    if (renderer.insideColor && renderer.insideColor.toLowerCase() !== '#ffffff') params.set('i', renderer.insideColor.replace('#', ''));
+    if (renderer.handleColor && renderer.handleColor.toLowerCase() !== '#ffffff') params.set('h', renderer.handleColor.replace('#', ''));
+    if (currentTheme && currentTheme !== 'light') params.set('th', currentTheme);
+    const title = document.getElementById('orderTitle').value.trim();
+    if (title) params.set('t', title);
+    return base + '?' + params.toString();
+  }
+
+  async function uploadTextureToImgBB(apiKey) {
+    const c = document.createElement('canvas');
+    c.width = 1600;
+    c.height = 800;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = renderer.bodyColor || '#ffffff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(texCanvas, 0, 0, c.width, c.height);
+
+    const dataUrl = c.toDataURL('image/jpeg', 0.86);
+    const base64 = dataUrl.split(',')[1];
+    const form = new FormData();
+    form.append('key', apiKey);
+    form.append('image', base64);
+    form.append('name', slugify(document.getElementById('orderTitle').value || 'kruzhka'));
+
+    const res = await fetch('https://api.imgbb.com/1/upload', { method: 'POST', body: form });
+    const json = await res.json();
+    if (!res.ok || !json || !json.success || !json.data || !json.data.url) {
+      throw new Error((json && json.error && json.error.message) || 'Не удалось загрузить картинку на ImgBB');
+    }
+    return json.data.url;
+  }
+
   function buildShareLink() {
-    // Compress composed print texture so URL hash stays as light as possible
+    // Fallback: compress composed print texture inside URL hash
     const c = document.createElement('canvas');
     c.width = 1024;
     c.height = 512;
@@ -1788,23 +1842,50 @@
     let bin = '';
     for (let i = 0; i < jsonBytes.length; i++) bin += String.fromCharCode(jsonBytes[i]);
     const b64 = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    const base = window.location.href.split('#')[0];
+    const base = window.location.href.split('#')[0].split('?')[0];
     return base + '#m=' + b64;
   }
 
-  document.getElementById('createLinkBtn').addEventListener('click', () => {
-    const link = buildShareLink();
+  document.getElementById('createLinkBtn').addEventListener('click', async () => {
+    const btn = document.getElementById('createLinkBtn');
     const box = document.getElementById('linkBox');
     const input = document.getElementById('shareLinkInput');
     const note = document.getElementById('linkNote');
+    const apiKey = imgbbKeyInput.value.trim();
+    const isLocalFile = window.location.protocol === 'file:';
+
+    if (apiKey) {
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Загружаю макет...';
+      try {
+        const imgUrl = await uploadTextureToImgBB(apiKey);
+        const shortLink = buildShortUrlFromImage(imgUrl);
+        input.value = shortLink;
+        box.classList.add('show');
+        note.textContent = isLocalFile
+          ? 'Макет загружен на ImgBB и короткая ссылка готова! Но так как программа открыта локально (file://), открой свой сайт на GitHub Pages, чтобы ссылка сразу работала у клиента.'
+          : 'Короткая ссылка готова! Можно отправлять в Telegram, WhatsApp или сократить через clck.ru.';
+        showToast('Короткая ссылка создана');
+      } catch (err) {
+        box.classList.add('show');
+        input.value = '';
+        note.textContent = 'Ошибка ImgBB: ' + (err && err.message ? err.message : 'проверь API-ключ и интернет.');
+        showToast('Не удалось загрузить на ImgBB');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+      return;
+    }
+
+    const link = buildShareLink();
     input.value = link;
     box.classList.add('show');
-
-    const isLocalFile = window.location.protocol === 'file:';
     if (isLocalFile) {
-      note.textContent = 'Ссылка создана и содержит весь макет. Но так как программа открыта с компьютера (file://), у клиента она откроется только после загрузки этого HTML-файла на сайт/хостинг. Чтобы отправить без хостинга прямо сейчас — нажми «3D-файл (HTML)» ниже.';
+      note.textContent = 'Вставь бесплатный ImgBB API-ключ выше, чтобы получать короткие ссылки автоматически. Без ключа создана длинная ссылка со встроенным макетом.';
     } else {
-      note.textContent = 'Готово! Отправь эту ссылку клиенту — у него сразу откроется 3D-кружка для просмотра со всех сторон.';
+      note.textContent = 'Создана длинная ссылка со встроенным макетом. Чтобы получать короткие ссылки автоматически, вставь бесплатный ImgBB API-ключ выше.';
     }
     showToast('Ссылка создана');
   });
@@ -1981,7 +2062,66 @@
   }
 
   // ===== Init & Render Loop =====
-  function tryLoadFromHash() {
+  function normalizeHex(value, fallback) {
+    if (!value) return fallback;
+    const raw = String(value).trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{3}$/.test(raw)) {
+      return '#' + raw.split('').map(ch => ch + ch).join('').toLowerCase();
+    }
+    if (/^[0-9a-fA-F]{6}$/.test(raw)) {
+      return '#' + raw.toLowerCase();
+    }
+    return fallback;
+  }
+
+  function applyViewerMode(cfg) {
+    document.body.classList.add('viewer-mode');
+    document.title = cfg.t || 'Просмотр макета кружки';
+    const brandTitle = document.querySelector('.brand h1');
+    const brandSub = document.querySelector('.brand span');
+    if (brandTitle) brandTitle.textContent = cfg.t || 'Кружка 3D';
+    if (brandSub) brandSub.textContent = '3D-просмотр';
+
+    renderer.bodyColor = normalizeHex(cfg.b, '#ffffff');
+    renderer.insideColor = normalizeHex(cfg.i, '#ffffff');
+    renderer.handleColor = normalizeHex(cfg.h, '#ffffff');
+    currentTheme = cfg.th || 'light';
+    stage.className = 'stage theme-' + currentTheme;
+    renderer.autoRotate = true;
+    document.getElementById('autoRotateBtn').classList.add('active');
+
+    const img = new Image();
+    if (/^https?:\/\//i.test(cfg.img)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      renderer.updatePrintTexture(img);
+      renderer.resize();
+    };
+    img.onerror = () => {
+      showToast('Не удалось загрузить макет по ссылке');
+    };
+    img.src = cfg.img;
+    renderer.resize();
+    return true;
+  }
+
+  function tryLoadFromLink() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const shortImg = params.get('img');
+      if (shortImg) {
+        return applyViewerMode({
+          img: shortImg.trim(),
+          b: params.get('b'),
+          i: params.get('i'),
+          h: params.get('h'),
+          th: params.get('th'),
+          t: params.get('t')
+        });
+      }
+    } catch (_) {}
+
     if (!window.location.hash.startsWith('#m=')) return false;
     try {
       const b64 = window.location.hash.slice(3).replace(/-/g, '+').replace(/_/g, '/');
@@ -1990,30 +2130,7 @@
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       const cfg = JSON.parse(new TextDecoder().decode(bytes));
       if (!cfg || !cfg.img) return false;
-
-      document.body.classList.add('viewer-mode');
-      document.title = cfg.t || 'Просмотр макета кружки';
-      const brandTitle = document.querySelector('.brand h1');
-      const brandSub = document.querySelector('.brand span');
-      if (brandTitle) brandTitle.textContent = cfg.t || 'Кружка 3D';
-      if (brandSub) brandSub.textContent = '3D-просмотр';
-
-      renderer.bodyColor = cfg.b || '#ffffff';
-      renderer.insideColor = cfg.i || '#ffffff';
-      renderer.handleColor = cfg.h || '#ffffff';
-      currentTheme = cfg.th || 'light';
-      stage.className = 'stage theme-' + currentTheme;
-      renderer.autoRotate = true;
-      document.getElementById('autoRotateBtn').classList.add('active');
-
-      const img = new Image();
-      img.onload = () => {
-        renderer.updatePrintTexture(img);
-        renderer.resize();
-      };
-      img.src = cfg.img;
-      renderer.resize();
-      return true;
+      return applyViewerMode(cfg);
     } catch (_) {
       return false;
     }
@@ -2021,7 +2138,7 @@
 
   window.addEventListener('resize', () => renderer.resize());
   updateLabels();
-  if (!tryLoadFromHash()) {
+  if (!tryLoadFromLink()) {
     setDemo();
   }
 
